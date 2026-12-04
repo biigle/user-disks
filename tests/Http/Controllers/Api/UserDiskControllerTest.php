@@ -654,6 +654,7 @@ class UserDiskControllerTest extends ApiTestCase
     public function testStoreWebDAV()
     {
         $this->beUser();
+        config(['user_disks.types' => []]);
         $this->mockController->shouldReceive('validateDiskAccess')->never();
         $this->postJson("/api/v1/user-disks", [
                 'name' => 'my disk',
@@ -776,6 +777,7 @@ class UserDiskControllerTest extends ApiTestCase
     public function testStoreElements()
     {
         $this->beUser();
+        config(['user_disks.types' => []]);
         $this->mockController->shouldReceive('validateDiskAccess')->never();
         $this->postJson("/api/v1/user-disks", [
                 'name' => 'my disk',
@@ -818,11 +820,12 @@ class UserDiskControllerTest extends ApiTestCase
     public function testStoreAruna()
     {
         $this->beUser();
+        config(['user_disks.types' => []]);
 
         $this->mockController->shouldReceive('validateDiskAccess')->never();
         $this->postJson("/api/v1/user-disks", [
                 'name' => 'my disk',
-                'type' => 'elements',
+                'type' => 'aruna',
             ])
             ->assertStatus(422)
             ->assertJsonValidationErrors(['type']);
@@ -865,6 +868,7 @@ class UserDiskControllerTest extends ApiTestCase
     public function testStoreAzure()
     {
         $this->beUser();
+        config(['user_disks.types' => []]);
 
         $this->mockController->shouldReceive('validateDiskAccess')->never();
         $this->postJson("/api/v1/user-disks", [
