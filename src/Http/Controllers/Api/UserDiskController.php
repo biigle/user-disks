@@ -109,7 +109,6 @@ class UserDiskController extends Controller
                 ->with('messageType', 'danger')
                 ->with('message', 'There was an error while obtaining the user attributes.');
         }
-            dd($user);
 
         try {
             $diskOptions = UserDisk::getDCacheTokenOptions($user->token);
@@ -401,6 +400,8 @@ class UserDiskController extends Controller
                 'token-exchange',
                 'offline_access',
             ])
+            // HAAI only issues a refresh token for offline_access with prompt=consent.
+            ->with(['prompt' => 'consent'])
             ->redirect();
     }
 }
