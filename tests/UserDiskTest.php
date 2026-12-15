@@ -4,9 +4,11 @@ namespace Biigle\Tests\Modules\UserDisks;
 
 use Biigle\Modules\UserDisks\UserDisk;
 use Biigle\Tests\UserTest;
+use Exception;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use ModelTestCase;
 
 class UserDiskTest extends ModelTestCase
@@ -15,6 +17,15 @@ class UserDiskTest extends ModelTestCase
      * The model class this class will test.
      */
     protected static $modelClass = UserDisk::class;
+
+    public function setUp(): void
+    {
+        parent::setUp();
+        config([
+            'services.haai.client_id' => 'haai-client-id',
+            'services.haai.client_secret' => 'haai-client-secret',
+        ]);
+    }
 
     public function testAttributes()
     {
@@ -217,6 +228,78 @@ class UserDiskTest extends ModelTestCase
         $this->assertNotEquals($time->toDateTimeString(), $this->model->expires_at->toDateTimeString());
     }
 
+    public function testExtendDCache()
+    {
+        config(['user_disks.expires_months' => 2]);
+        $disk = UserDisk::factory()->create([
+            'type' => 'dcache',
+            'expires_at' => now()->addWeek(),
+        ]);
+        $time = $disk->expires_at;
+        $disk->extend();
+        $this->assertEquals($time->toDateTimeString(), $disk->fresh()->expires_at->toDateTimeString());
+    }
+
+    public function testGetHaaiRefreshTokenExpiresAt()
+    {
+        $exp = now()->addDays(90)->getTimestamp();
+
+        Http::fake([
+            'login.helmholtz.de/oauth2/introspect' => Http::response([
+                'active' => true,
+                'exp' => $exp,
+            ], 200),
+        ]);
+
+        $expiresAt = UserDisk::getHaaiRefreshTokenExpiresAt('refresh-token');
+        $this->assertEquals($exp, $expiresAt->getTimestamp());
+
+        Http::assertSent(function ($request) {
+            return $request->url() === config('user_disks.dcache-token-exchange.helmholtz_introspection_endpoint')
+                && $request['token'] === 'refresh-token'
+                && $request['token_type_hint'] === 'refresh_token'
+                && $request->hasHeader('Authorization', 'Basic '.base64_encode('haai-client-id:haai-client-secret'));
+        });
+    }
+
+    public function testGetHaaiRefreshTokenExpiresAtHttpError()
+    {
+        config(['user_disks.dcache-token-exchange.haai_refresh_token_lifetime_days' => 30]);
+        $this->freezeTime();
+
+        Http::fake([
+            'login.helmholtz.de/oauth2/introspect' => Http::response(['error' => 'server_error'], 500),
+        ]);
+
+        Log::shouldReceive('warning')->once();
+
+        $expiresAt = UserDisk::getHaaiRefreshTokenExpiresAt('refresh-token');
+        $this->assertEquals(now()->addDays(30)->getTimestamp(), $expiresAt->getTimestamp());
+    }
+
+    public function testGetHaaiRefreshTokenExpiresAtNoExp()
+    {
+        config(['user_disks.dcache-token-exchange.haai_refresh_token_lifetime_days' => 30]);
+        $this->freezeTime();
+
+        Http::fake([
+            'login.helmholtz.de/oauth2/introspect' => Http::response(['active' => true], 200),
+        ]);
+
+        $expiresAt = UserDisk::getHaaiRefreshTokenExpiresAt('refresh-token');
+        $this->assertEquals(now()->addDays(30)->getTimestamp(), $expiresAt->getTimestamp());
+    }
+
+    public function testGetHaaiRefreshTokenExpiresAtInactive()
+    {
+        Http::fake([
+            'login.helmholtz.de/oauth2/introspect' => Http::response(['active' => false], 200),
+        ]);
+
+        $this->expectException(Exception::class);
+        UserDisk::getHaaiRefreshTokenExpiresAt('refresh-token');
+    }
+
     public function testUniqueProperties()
     {
         self::create([
@@ -280,54 +363,6 @@ class UserDiskTest extends ModelTestCase
         $this->assertFalse($disk->isDCacheAccessTokenExpiring());
     }
 
-    public function testIsDCacheRefreshTokenExpiring()
-    {
-        $disk = UserDisk::factory()->create([
-            'type' => 'dcache',
-            'options' => [
-                'refresh_token_expires_at' => '2025-11-27 16:06:00',
-            ],
-        ]);
-
-        $this->assertTrue($disk->isDCacheRefreshTokenExpiring());
-    }
-
-    public function testIsDCacheRefreshTokenExpiringExactlyTwoHours()
-    {
-        $disk = UserDisk::factory()->create([
-            'type' => 'dcache',
-            'options' => [
-                'refresh_token_expires_at' => now()->addHours(2),
-            ],
-        ]);
-
-        $this->assertTrue($disk->isDCacheRefreshTokenExpiring());
-    }
-
-    public function testIsDCacheRefreshTokenExpiringMoreThanTwoHours()
-    {
-        $disk = UserDisk::factory()->create([
-            'type' => 'dcache',
-            'options' => [
-                'refresh_token_expires_at' => now()->addHours(3),
-            ],
-        ]);
-
-        $this->assertFalse($disk->isDCacheRefreshTokenExpiring());
-    }
-
-    public function testIsDCacheRefreshTokenExpiringNonDCache()
-    {
-        $disk = UserDisk::factory()->create([
-            'type' => 's3',
-            'options' => [
-                'refresh_token_expires_at' => now()->addHour(),
-            ],
-        ]);
-
-        $this->assertFalse($disk->isDCacheRefreshTokenExpiring());
-    }
-
     public function testRefreshDCacheToken()
     {
         config([
@@ -335,22 +370,31 @@ class UserDiskTest extends ModelTestCase
             'user_disks.dcache-token-exchange.client_secret' => 'test-client-secret',
         ]);
 
-        Http::fake([
-            'keycloak.desy.de/*' => Http::response([
-                'access_token' => 'new-access-token',
-                'refresh_token' => 'new-refresh-token',
-                'expires_in' => 3600,
-                'refresh_expires_in' => 7200,
-            ], 200),
-        ]);
+        Http::fake(function ($request) {
+            if (str_contains($request->url(), 'keycloak.desy.de')) {
+                return Http::response([
+                    'access_token' => 'new-access-token',
+                    'expires_in' => 300,
+                ], 200);
+            }
+
+            // HAAI does not return a new refresh token.
+            if ($request['grant_type'] === 'refresh_token') {
+                return Http::response([
+                    'access_token' => 'haai-access-token',
+                    'expires_in' => 4000,
+                ], 200);
+            }
+
+            return Http::response(['access_token' => 'intermediate-token'], 200);
+        });
 
         $disk = UserDisk::factory()->create([
             'type' => 'dcache',
             'options' => [
                 'token' => 'old-token',
-                'refresh_token' => 'old-refresh-token',
+                'haai_refresh_token' => 'old-refresh-token',
                 'token_expires_at' => now()->addMinutes(30),
-                'refresh_token_expires_at' => now()->addHour(),
             ],
         ]);
 
@@ -359,25 +403,42 @@ class UserDiskTest extends ModelTestCase
         $this->assertTrue($result);
         $disk->refresh();
         $this->assertEquals('new-access-token', $disk->options['token']);
-        $this->assertEquals('new-refresh-token', $disk->options['refresh_token']);
+        $this->assertEquals('old-refresh-token', $disk->options['haai_refresh_token']);
+
+        Http::assertSent(function ($request) {
+            return str_contains($request->url(), 'login.helmholtz.de')
+                && $request['grant_type'] === 'refresh_token'
+                && $request['refresh_token'] === 'old-refresh-token'
+                && $request->hasHeader('Authorization', 'Basic '.base64_encode('haai-client-id:haai-client-secret'));
+        });
+
+        Http::assertSent(function ($request) {
+            return str_contains($request->url(), 'login.helmholtz.de')
+                && $request['grant_type'] === 'urn:ietf:params:oauth:grant-type:token-exchange'
+                && $request['subject_token'] === 'haai-access-token';
+        });
+
+        Http::assertSent(function ($request) {
+            return str_contains($request->url(), 'keycloak.desy.de')
+                && $request['assertion'] === 'intermediate-token';
+        });
     }
 
     public function testRefreshDCacheTokenHttpError()
     {
-        config([
-            'user_disks.dcache-token-exchange.client_id' => 'test-client-id',
-            'user_disks.dcache-token-exchange.client_secret' => 'test-client-secret',
-        ]);
-
         Http::fake([
-            'keycloak.desy.de/*' => Http::response(['error' => 'invalid_grant'], 400),
+            'login.helmholtz.de/*' => Http::response(['error' => 'server_error'], 500),
         ]);
 
+        Log::shouldReceive('warning')->once();
+
+        $expires = now()->addWeeks(3);
         $disk = UserDisk::factory()->create([
             'type' => 'dcache',
+            'expires_at' => $expires,
             'options' => [
                 'token' => 'old-token',
-                'refresh_token' => 'old-refresh-token',
+                'haai_refresh_token' => 'old-refresh-token',
             ],
         ]);
 
@@ -386,6 +447,45 @@ class UserDiskTest extends ModelTestCase
         $this->assertFalse($result);
         $disk->refresh();
         $this->assertEquals('old-token', $disk->options['token']);
-        $this->assertEquals('old-refresh-token', $disk->options['refresh_token']);
+        $this->assertEquals('old-refresh-token', $disk->options['haai_refresh_token']);
+        $this->assertEquals($expires->toDateTimeString(), $disk->expires_at->toDateTimeString());
+    }
+
+    public function testRefreshDCacheTokenInvalidGrant()
+    {
+        Http::fake([
+            'login.helmholtz.de/*' => Http::response(['error' => 'invalid_grant'], 400),
+        ]);
+
+        Log::shouldReceive('warning')->once();
+
+        $expires = now()->addWeeks(3);
+        $disk = UserDisk::factory()->create([
+            'type' => 'dcache',
+            'expires_at' => $expires,
+            'options' => [
+                'token' => 'old-token',
+                'haai_refresh_token' => 'old-refresh-token',
+            ],
+        ]);
+
+        $this->assertFalse($disk->refreshDCacheToken());
+        $disk->refresh();
+        $this->assertEquals($expires->toDateTimeString(), $disk->expires_at->toDateTimeString());
+        $this->assertEquals('old-token', $disk->options['token']);
+        Http::assertSentCount(1);
+    }
+
+    public function testRefreshDCacheTokenNoRefreshToken()
+    {
+        Http::fake();
+
+        $disk = UserDisk::factory()->create([
+            'type' => 'dcache',
+            'options' => ['token' => 'old-token'],
+        ]);
+
+        $this->assertFalse($disk->refreshDCacheToken());
+        Http::assertNothingSent();
     }
 }

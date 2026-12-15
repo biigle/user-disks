@@ -70,4 +70,22 @@ class UserDisksServiceProviderTest extends TestCase
         $disk->refresh();
         $this->assertNotEquals($time->toDateTimeString(), $disk->expires_at->toDateTimeString());
     }
+
+    public function testDoNotUpdateExpiresAtOnAccessDCache()
+    {
+        config(['user_disks.expires_months' => 2]);
+        config(['user_disks.templates.dcache' => [
+            'driver' => 'local',
+            'root' => storage_path('framework/testing/disks/test'),
+        ]]);
+        $time = now()->addWeek();
+        $disk = UserDisk::factory()->create([
+            'type' => 'dcache',
+            'expires_at' => $time,
+            'options' => [],
+        ]);
+        Storage::disk("disk-{$disk->id}");
+        $disk->refresh();
+        $this->assertEquals($time->toDateTimeString(), $disk->expires_at->toDateTimeString());
+    }
 }

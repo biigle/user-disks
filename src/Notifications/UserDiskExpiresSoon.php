@@ -67,7 +67,7 @@ class UserDiskExpiresSoon extends Notification implements ShouldQueue
 
         $message = (new MailMessage)
             ->subject('Your BIIGLE storage disk will expire soon')
-            ->line("Your storage disk will expire {$diff}.")
+            ->line("Your storage disk \"{$this->disk->name}\" will expire {$diff}. It will be deleted unless you extend it.")
             ->action("View storage disk", route('storage-disks'));
 
         return $message;
@@ -85,7 +85,7 @@ class UserDiskExpiresSoon extends Notification implements ShouldQueue
 
         $array = [
             'title' => 'Your storage disk will expire soon',
-            'message' => "Your storage disk will expire {$diff}.",
+            'message' => "Your storage disk \"{$this->disk->name}\" will expire {$diff}. It will be deleted unless you extend it.",
             'action' => 'View storage disk',
             'actionLink' => route('storage-disks'),
         ];

@@ -10,7 +10,6 @@ use Biigle\Modules\UserDisks\UserDisk;
 use Exception;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -104,7 +103,7 @@ class UserDiskController extends Controller
      */
     public function dCacheCallback(Request $request)
     {
-        // This is null if a new disk is created.
+        // This is null if a new disk is created. Otherwise an existing disk is extended.
         $id = $request->session()->pull('dcache-disk-id');
 
         if (is_null($id)) {
@@ -117,7 +116,18 @@ class UserDiskController extends Controller
             }
 
         } else {
-            $redirectResponse = redirect()->route('update-storage-disks', $id);
+            $redirectResponse = redirect()->route('storage-disks');
+            $disk = UserDisk::find($id);
+
+            if (is_null($disk)) {
+                return $redirectResponse
+                    ->with('messageType', 'danger')
+                    ->with('message', 'The storage disk could not be found.');
+            } else if (!$request->user()->can('update', $disk)) {
+                return $redirectResponse
+                    ->with('messageType', 'danger')
+                    ->with('message', 'You are not authorized to update this storage disk.');
+            }
         }
 
         try {
@@ -132,61 +142,17 @@ class UserDiskController extends Controller
                 ->with('message', 'There was an error while obtaining the user attributes.');
         }
 
-        // Step 1: Exchange the HAAI token for one addressed to dCache Keycloak.
-        // The audience claim in the resulting token must match the Keycloak
-        // realm so Keycloak accepts it in the JWT Authorization Grant (step 2).
-        try {
-            $url = config('user_disks.dcache-token-exchange.helmholtz_token_endpoint');
-            // The HAAI token endpoint expects the client credentials in the
-            // Authorization header (see the biigle/laravel-socialite-haai provider).
-            $helmholtzResponse = Http::asForm()
-                ->withBasicAuth(
-                    config('services.haai.client_id'),
-                    config('services.haai.client_secret')
-                )
-                ->post($url, [
-                    'grant_type' => 'urn:ietf:params:oauth:grant-type:token-exchange',
-                    'subject_token' => $user->token,
-                    'subject_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
-                    'requested_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
-                    'audience' => config('user_disks.dcache-token-exchange.keycloak_audience'),
-                    'scope' => 'openid profile email token-exchange',
-                ])->throw();
-        } catch (Exception $e) {
-            Log::error('There was an error during the HAAI token exchange.', ['exception' => $e]);
+        // HAAI only issues a refresh token if the offline_access scope was granted.
+        if (empty($user->refreshToken)) {
+            Log::error('The HAAI response contained no refresh token.');
 
             return $redirectResponse
                 ->with('messageType', 'danger')
-                ->with('message', 'There was an error during the HAAI token exchange.');
+                ->with('message', 'There was an error while obtaining a dCache token.');
         }
 
-        $intermediateToken = $helmholtzResponse->json('access_token');
-
-        if (!$intermediateToken) {
-            // Don't log the response body because it may contain other tokens.
-            Log::error('The HAAI token exchange response contained no access token.', [
-                'status' => $helmholtzResponse->status(),
-            ]);
-
-            return $redirectResponse
-                ->with('messageType', 'danger')
-                ->with('message', 'There was an error during the HAAI token exchange.');
-        }
-
-        // Step 2: JWT Authorization Grant: present the Keycloak-addressed token to
-        // Keycloak to obtain the final dCache access and refresh tokens.
         try {
-            $url = config('user_disks.dcache-token-exchange.token_endpoint');
-            $response = Http::asForm()->post($url, [
-                'grant_type' => 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-                'assertion' => $intermediateToken,
-                'client_id' => config('user_disks.dcache-token-exchange.client_id'),
-                'client_secret' => config('user_disks.dcache-token-exchange.client_secret'),
-                // Setting the scope here is critical, otherwise the scope will be reset
-                // to the default scope after token refresh (and the token will no longer
-                // work for dCache).
-                'scope' => 'openid profile email',
-            ])->throw();
+            $diskOptions = UserDisk::getDCacheTokenOptions($user->token);
         } catch (Exception $e) {
             Log::error('There was an error while obtaining a dCache token.', ['exception' => $e]);
 
@@ -195,13 +161,20 @@ class UserDiskController extends Controller
                 ->with('message', 'There was an error while obtaining a dCache token.');
         }
 
-        $data = $response->json();
-        $diskOptions = [
-            'token' => $data['access_token'],
-            'refresh_token' => $data['refresh_token'],
-            'token_expires_at' => now()->addSeconds($data['expires_in']),
-            'refresh_token_expires_at' => now()->addSeconds($data['refresh_expires_in']),
-        ];
+        // The HAAI offline token is the long lived credential from which new dCache
+        // tokens are obtained, as the JWT Authorization Grant issues no refresh token.
+        $diskOptions['haai_refresh_token'] = $user->refreshToken;
+
+        // The disk can only be used as long as the HAAI refresh token is valid.
+        try {
+            $expiresAt = UserDisk::getHaaiRefreshTokenExpiresAt($user->refreshToken);
+        } catch (Exception $e) {
+            Log::error('The HAAI refresh token is invalid.', ['exception' => $e]);
+
+            return $redirectResponse
+                ->with('messageType', 'danger')
+                ->with('message', 'There was an error while obtaining a dCache token.');
+        }
 
         // The auth flow was initiated for a new storage disk.
         if (is_null($id)) {
@@ -217,46 +190,37 @@ class UserDiskController extends Controller
                     $name,
                     'dcache',
                     $request->user()->id,
-                    $diskOptions
+                    $diskOptions,
+                    $expiresAt
                 );
             } catch (ValidationException $e) {
                 throw $e->redirectTo(route('create-storage-disks'));
             }
         }
 
-        // Otherwise the auth flow was initiated for an existing storage disk.
-        $disk = UserDisk::find($id);
-
-        if (is_null($disk)) {
-            return redirect()->route('create-storage-disks')
-                ->with('messageType', 'danger')
-                ->with('message', 'The storage disk could not be found.');
-        } else if (!$request->user()->can('update', $disk)) {
-            return redirect()->route('create-storage-disks')
-                ->with('messageType', 'danger')
-                ->with('message', 'You are not authorized to update this storage disk.');
-        }
-
+        // Otherwise the auth flow was initiated to extend an existing storage disk.
         $disk->options = array_merge($disk->options, $diskOptions);
+        $disk->expires_at = $expiresAt;
         $disk->save();
 
         return $redirectResponse
             ->with('messageType', 'success')
-            ->with('message', 'The dCache token was refreshed.');
-
+            ->with('message', 'Storage disk extended');
     }
 
     /**
      * Check if a new storage disk has valid options/credentials and create it
      */
-    protected function validateAndCreateDisk(string $name, string $type, int $userId, array $options = [])
+    protected function validateAndCreateDisk(string $name, string $type, int $userId, array $options = [], ?\DateTimeInterface $expiresAt = null)
     {
-        $disk = DB::transaction(function () use ($name, $type, $userId, $options) {
+        $expiresAt ??= now()->addMonths(config('user_disks.expires_months'));
+
+        $disk = DB::transaction(function () use ($name, $type, $userId, $options, $expiresAt) {
             $disk = UserDisk::create([
                 'name' => $name,
                 'type' => $type,
                 'user_id' => $userId,
-                'expires_at' => now()->addMonths(config('user_disks.expires_months')),
+                'expires_at' => $expiresAt,
                 'options' => $options,
             ]);
 
@@ -326,12 +290,6 @@ class UserDiskController extends Controller
 
             $request->disk->save();
 
-            if ($request->disk->isDCacheRefreshTokenExpiring()) {
-                $request->session()->put('dcache-disk-id', $request->disk->id);
-
-                return $this->dCacheAuthFlow();
-            }
-
             match ($request->disk->type) {
                 's3' => $this->validateS3Config($request->disk),
                 'aruna' => $this->validateS3Config($request->disk),
@@ -354,6 +312,8 @@ class UserDiskController extends Controller
      * @apiName ExtendStorageDisk
      * @apiPermission storageDiskOwner
      *
+     * @apiDescription dCache storage disks can only be extended in the browser, as this requires a new login.
+     *
      * @apiParam {Number} id The storage disk ID.
      *
      * @param ExtendUserDisk $request
@@ -361,6 +321,18 @@ class UserDiskController extends Controller
      */
     public function extend(ExtendUserDisk $request)
     {
+        if ($request->disk->type === 'dcache') {
+            if ($this->isAutomatedRequest()) {
+                throw ValidationException::withMessages([
+                    'id' => 'dCache storage disks can only be extended in the browser.',
+                ]);
+            }
+
+            $request->session()->put('dcache-disk-id', $request->disk->id);
+
+            return $this->dCacheAuthFlow();
+        }
+
         $request->disk->extend();
 
         if (!$this->isAutomatedRequest()) {
@@ -473,8 +445,19 @@ class UserDiskController extends Controller
     {
         return Socialite::driver('haai')
             ->redirectUrl(url('/user-disks/dcache/callback'))
-            // eduperson_principal_name is critical for the token exchange!
-            ->setScopes(['openid', 'profile', 'email', 'eduperson_principal_name'])
+            // eduperson_principal_name and token-exchange are critical for the token
+            // exchange (the subject token must carry the token-exchange scope).
+            // offline_access is required for the long lived HAAI refresh token.
+            ->setScopes([
+                'openid',
+                'profile',
+                'email',
+                'eduperson_principal_name',
+                'token-exchange',
+                'offline_access',
+            ])
+            // HAAI only issues a refresh token for offline_access with prompt=consent.
+            ->with(['prompt' => 'consent'])
             ->redirect();
     }
 }

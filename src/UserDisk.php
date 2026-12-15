@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 class UserDisk extends Model
 {
@@ -132,6 +133,12 @@ class UserDisk extends Model
      */
     public function extend()
     {
+        // The expiration of dCache disks is bound to the HAAI refresh token, which
+        // can only be renewed by a new interactive login.
+        if ($this->type === 'dcache') {
+            return;
+        }
+
         $this->update(['expires_at' => now()->addMonths(config('user_disks.expires_months'))]);
     }
 
@@ -157,62 +164,143 @@ class UserDisk extends Model
     }
 
     /**
-     * Check if the dcache refresh token is about to expire (within 2 hours).
+     * Obtain a new dCache access token with a HAAI access token.
      *
-     * @return bool
+     * @param string $haaiAccessToken
+     * @throws Exception If any step of the token chain fails
+     * @return array Disk options for the new dCache access token
      */
-    public function isDCacheRefreshTokenExpiring()
+    public static function getDCacheTokenOptions($haaiAccessToken)
     {
-        if ($this->type !== 'dcache') {
-            return false;
+        // Step 1: Exchange the HAAI token for one addressed to dCache Keycloak.
+        // The audience claim in the resulting token must match the Keycloak
+        // realm so Keycloak accepts it in the JWT Authorization Grant (step 2).
+        // The HAAI token endpoint expects the client credentials in the
+        // Authorization header (see the biigle/laravel-socialite-haai provider).
+        $response = Http::asForm()
+            ->withBasicAuth(
+                config('services.haai.client_id'),
+                config('services.haai.client_secret')
+            )
+            ->post(config('user_disks.dcache-token-exchange.helmholtz_token_endpoint'), [
+                'grant_type' => 'urn:ietf:params:oauth:grant-type:token-exchange',
+                'subject_token' => $haaiAccessToken,
+                'subject_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
+                'requested_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
+                'audience' => config('user_disks.dcache-token-exchange.keycloak_audience'),
+                'scope' => 'openid profile email token-exchange',
+            ])->throw();
+
+        $intermediateToken = $response->json('access_token');
+
+        if (!$intermediateToken) {
+            // Don't include the response body because a successful response may
+            // contain other tokens.
+            throw new Exception('The HAAI token exchange response contained no access token.');
         }
 
-        $refreshTokenExpiresAt = $this->options['refresh_token_expires_at'] ?? null;
+        // Step 2: JWT Authorization Grant: present the Keycloak-addressed token to
+        // dCache Keycloak to obtain the dCache access token. This grant never issues
+        // a refresh token (it always creates a transient session), so the HAAI
+        // offline token is kept to run this chain again.
+        $response = Http::asForm()
+            ->post(config('user_disks.dcache-token-exchange.token_endpoint'), [
+                'grant_type' => 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+                'assertion' => $intermediateToken,
+                'client_id' => config('user_disks.dcache-token-exchange.client_id'),
+                'client_secret' => config('user_disks.dcache-token-exchange.client_secret'),
+                // Setting the scope here is critical, otherwise the scope will be reset
+                // to the default scope (and the token will no longer work for dCache).
+                'scope' => 'openid profile email',
+            ])->throw();
 
-        if (is_null($refreshTokenExpiresAt)) {
-            return false;
-        }
+        $data = $response->json();
 
-        return Carbon::parse($refreshTokenExpiresAt) <= now()->addHours(2);
+        return [
+            'token' => $data['access_token'],
+            'token_expires_at' => now()->addSeconds($data['expires_in']),
+        ];
     }
 
     /**
-     * Refresh the dcache access and refresh tokens.
+     * Determine the expiration date of a HAAI refresh token.
+     *
+     * HAAI does not include the refresh token expiration in the token response, so
+     * it is obtained via token introspection.
+     *
+     * @param string $refreshToken
+     * @throws Exception If the introspection reports the refresh token as inactive
+     * @return Carbon
+     */
+    public static function getHaaiRefreshTokenExpiresAt($refreshToken)
+    {
+        $fallback = now()->addDays(config('user_disks.dcache-token-exchange.haai_refresh_token_lifetime_days'));
+
+        try {
+            $data = Http::asForm()
+                ->withBasicAuth(
+                    config('services.haai.client_id'),
+                    config('services.haai.client_secret')
+                )
+                ->post(config('user_disks.dcache-token-exchange.helmholtz_introspection_endpoint'), [
+                    'token' => $refreshToken,
+                    'token_type_hint' => 'refresh_token',
+                ])
+                ->throw()
+                ->json();
+        } catch (Exception $e) {
+            Log::warning('Could not introspect the HAAI refresh token.', ['exception' => $e]);
+
+            return $fallback;
+        }
+
+        // An inactive token is unusable, so the fallback lifetime would be wrong.
+        if (($data['active'] ?? null) === false) {
+            throw new Exception('The HAAI refresh token is not active.');
+        }
+
+        if (!empty($data['exp'])) {
+            // Eloquent stores the wall-clock time without timezone conversion.
+            return Carbon::createFromTimestamp($data['exp'], config('app.timezone'));
+        }
+
+        return $fallback;
+    }
+
+    /**
+     * Refresh the dcache access token with the HAAI offline token.
      *
      * @return bool True if the refresh was successful, false otherwise
      */
     public function refreshDCacheToken()
     {
-        $refreshToken = $this->options['refresh_token'] ?? null;
+        $refreshToken = $this->options['haai_refresh_token'] ?? null;
 
         if (!$refreshToken) {
             return false;
         }
 
-        $postData = [
-            'client_id' => config('user_disks.dcache-token-exchange.client_id'),
-            'client_secret' => config('user_disks.dcache-token-exchange.client_secret'),
-            'grant_type' => 'refresh_token',
-            'refresh_token' => $refreshToken,
-        ];
-
         try {
-            $response = Http::asForm()->post(config('user_disks.dcache-token-exchange.token_endpoint'), $postData);
+            $response = Http::asForm()
+                ->withBasicAuth(
+                    config('services.haai.client_id'),
+                    config('services.haai.client_secret')
+                )
+                ->post(config('user_disks.dcache-token-exchange.helmholtz_token_endpoint'), [
+                    'grant_type' => 'refresh_token',
+                    'refresh_token' => $refreshToken,
+                ]);
+
+            $data = $response->throw()->json();
+            $options = array_merge(
+                $this->options,
+                static::getDCacheTokenOptions($data['access_token'])
+            );
         } catch (Exception $e) {
+            Log::warning("Could not refresh the dCache token of storage disk {$this->id}.", ['exception' => $e]);
+
             return false;
         }
-
-        if (!$response->successful()) {
-            return false;
-        }
-
-        $data = $response->json();
-
-        $options = $this->options;
-        $options['token'] = $data['access_token'];
-        $options['refresh_token'] = $data['refresh_token'];
-        $options['token_expires_at'] = now()->addSeconds($data['expires_in']);
-        $options['refresh_token_expires_at'] = now()->addSeconds($data['refresh_expires_in']);
 
         $this->update(['options' => $options]);
 

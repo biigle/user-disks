@@ -137,15 +137,31 @@ class UserDiskControllerTest extends ApiTestCase
     {
         $disk = UserDisk::factory()->create([
             'type' => 'dcache',
+            'expires_at' => now()->addWeeks(3),
             'options' => [
                 'token' => 'access_token',
-                'refresh_token' => 'refresh_token',
+                'haai_refresh_token' => 'refresh_token',
                 'token_expires_at' => now()->addHour(),
-                'refresh_token_expires_at' => now()->addDay(),
             ],
         ]);
         $this->be($disk->user);
-        $this->get("storage-disks/{$disk->id}")->assertStatus(200);
+        $this->get("storage-disks/{$disk->id}")
+            ->assertStatus(200)
+            ->assertSeeText('You need to re-authorize the connection '.$disk->expires_at->diffForHumans())
+            ->assertSeeText('BIIGLE will notify you in time.');
+    }
+
+    public function testUpdateDCacheExpired()
+    {
+        $disk = UserDisk::factory()->create([
+            'type' => 'dcache',
+            'expires_at' => now()->subDay(),
+            'options' => ['haai_refresh_token' => 'refresh_token'],
+        ]);
+        $this->be($disk->user);
+        $this->get("storage-disks/{$disk->id}")
+            ->assertStatus(200)
+            ->assertSeeText('Your Helmholtz AAI authorization for this storage disk has expired.');
     }
 
     public function testUpdateAzure()
