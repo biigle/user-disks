@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 class UserDisk extends Model
 {
@@ -132,6 +133,12 @@ class UserDisk extends Model
      */
     public function extend()
     {
+        // The expiration of dCache disks is bound to the HAAI refresh token, which
+        // can only be renewed by a new interactive login.
+        if ($this->type === 'dcache') {
+            return;
+        }
+
         $this->update(['expires_at' => now()->addMonths(config('user_disks.expires_months'))]);
     }
 
@@ -154,27 +161,6 @@ class UserDisk extends Model
         }
 
         return Carbon::parse($tokenExpiresAt) <= now()->addMinute();
-    }
-
-    /**
-     * Check if the HAAI refresh token is about to expire (within 2 hours).
-     *
-     * @return bool
-     */
-    public function isDCacheRefreshTokenExpiring()
-    {
-        if ($this->type !== 'dcache') {
-            return false;
-        }
-
-        $refreshTokenExpiresAt = $this->options['haai_refresh_token_expires_at'] ?? null;
-
-        // Offline tokens have no expiration date.
-        if (is_null($refreshTokenExpiresAt)) {
-            return false;
-        }
-
-        return Carbon::parse($refreshTokenExpiresAt) <= now()->addHours(2);
     }
 
     /**
@@ -236,6 +222,51 @@ class UserDisk extends Model
     }
 
     /**
+     * Determine the expiration date of a HAAI refresh token.
+     *
+     * HAAI does not include the refresh token expiration in the token response, so
+     * it is obtained via token introspection.
+     *
+     * @param string $refreshToken
+     * @throws Exception If the introspection reports the refresh token as inactive
+     * @return Carbon
+     */
+    public static function getHaaiRefreshTokenExpiresAt($refreshToken)
+    {
+        $fallback = now()->addDays(config('user_disks.dcache-token-exchange.haai_refresh_token_lifetime_days'));
+
+        try {
+            $data = Http::asForm()
+                ->withBasicAuth(
+                    config('services.haai.client_id'),
+                    config('services.haai.client_secret')
+                )
+                ->post(config('user_disks.dcache-token-exchange.helmholtz_introspection_endpoint'), [
+                    'token' => $refreshToken,
+                    'token_type_hint' => 'refresh_token',
+                ])
+                ->throw()
+                ->json();
+        } catch (Exception $e) {
+            Log::warning('Could not introspect the HAAI refresh token.', ['exception' => $e]);
+
+            return $fallback;
+        }
+
+        // An inactive token is unusable, so the fallback lifetime would be wrong.
+        if (($data['active'] ?? null) === false) {
+            throw new Exception('The HAAI refresh token is not active.');
+        }
+
+        if (!empty($data['exp'])) {
+            // Eloquent stores the wall-clock time without timezone conversion.
+            return Carbon::createFromTimestamp($data['exp'], config('app.timezone'));
+        }
+
+        return $fallback;
+    }
+
+    /**
      * Refresh the dcache access token with the HAAI offline token.
      *
      * @return bool True if the refresh was successful, false otherwise
@@ -257,22 +288,28 @@ class UserDisk extends Model
                 ->post(config('user_disks.dcache-token-exchange.helmholtz_token_endpoint'), [
                     'grant_type' => 'refresh_token',
                     'refresh_token' => $refreshToken,
-                ])->throw();
+                ]);
 
-            $data = $response->json();
+            // The refresh token was revoked or expired, so the disk is unusable until
+            // the user logs in again. Expiring it makes the UI and notifications show
+            // that.
+            if ($response->status() === 400 && $response->json('error') === 'invalid_grant') {
+                Log::warning("The HAAI refresh token of storage disk {$this->id} is invalid.");
+                $this->update(['expires_at' => now()]);
+
+                return false;
+            }
+
+            $data = $response->throw()->json();
             $options = array_merge(
                 $this->options,
                 static::getDCacheTokenOptions($data['access_token'])
             );
         } catch (Exception $e) {
+            Log::warning("Could not refresh the dCache token of storage disk {$this->id}.", ['exception' => $e]);
+
             return false;
         }
-
-        $options['haai_refresh_token'] = $data['refresh_token'];
-        // Offline tokens have no expiration date, in which case refresh_expires_in is 0.
-        $options['haai_refresh_token_expires_at'] = ($data['refresh_expires_in'] ?? 0) > 0
-            ? now()->addSeconds($data['refresh_expires_in'])
-            : null;
 
         $this->update(['options' => $options]);
 

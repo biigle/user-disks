@@ -167,6 +167,10 @@ return [
      */
     'dcache-token-exchange' => [
         'helmholtz_token_endpoint' => env('DCACHE_HELMHOLTZ_TOKEN_ENDPOINT', 'https://login.helmholtz.de/oauth2/token'),
+        'helmholtz_introspection_endpoint' => env('DCACHE_HELMHOLTZ_INTROSPECTION_ENDPOINT', 'https://login.helmholtz.de/oauth2/introspect'),
+        // Used as the HAAI refresh token lifetime if it can't be determined via
+        // introspection.
+        'haai_refresh_token_lifetime_days' => env('DCACHE_HAAI_REFRESH_TOKEN_LIFETIME_DAYS', 90),
         'token_endpoint' => env('DCACHE_TOKEN_ENDPOINT', 'https://keycloak.desy.de/auth/realms/production/protocol/openid-connect/token'),
         // Keycloak realm URL used as the audience claim in the intermediate Helmholtz token.
         'keycloak_audience' => env('DCACHE_KEYCLOAK_AUDIENCE', 'https://keycloak.desy.de/auth/realms/production'),

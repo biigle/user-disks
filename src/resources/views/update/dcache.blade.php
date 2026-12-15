@@ -1,11 +1,13 @@
 <div class="col-xs-12">
-    @if (!($disk->options['haai_refresh_token'] ?? null))
-        <p class="text-warning">
-            Your dCache access token is expired and cannot be automatically refreshed. Click on "update disk" below to request a new token.
-        </p>
+    @if ($disk->expires_at > now())
+        <div class="panel panel-info">
+            <div class="panel-body text-info">
+                dCache is connected through your Helmholtz AAI account. You need to re-authorize the connection <span title="{{$disk->expires_at}}">{{$disk->expires_at->diffForHumans()}}</span> to keep using this storage disk. BIIGLE will notify you in time.
+            </div>
+        </div>
     @else
-        <p class="text-muted">
-            dCache is connected through your Helmholtz AAI account.
+        <p class="text-warning">
+            Your Helmholtz AAI authorization for this storage disk has expired. Extend the storage disk to re-authorize it.
         </p>
     @endif
 </div>

@@ -9,7 +9,7 @@
 </p>
 
 <p>
-    <strong>Note:</strong> The authentication tokens for dCache storage disks have a limited lifetime. BIIGLE will automatically refresh your tokens when they are about to expire. If this fails for some reason, you may have to re-authenticate by editing the storage disk and clicking the "update disk" button.
+    <strong>Note:</strong> The Helmholtz AAI login of a dCache storage disk is only valid for a limited time. The storage disk expires with the login, and you have to extend it to log in again. BIIGLE will notify you before the storage disk expires.
 </p>
 
 <p>

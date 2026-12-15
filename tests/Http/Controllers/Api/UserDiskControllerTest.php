@@ -1403,9 +1403,8 @@ class UserDiskControllerTest extends ApiTestCase
             'name' => 'my dcache',
             'options' => [
                 'token' => 'access_token',
-                'refresh_token' => 'refresh_token',
+                'haai_refresh_token' => 'refresh_token',
                 'token_expires_at' => now()->addHour(),
-                'refresh_token_expires_at' => now()->addDay(),
             ],
         ]);
 
@@ -1486,6 +1485,319 @@ class UserDiskControllerTest extends ApiTestCase
         $this->postJson("/api/v1/user-disks/{$id}/extend")->assertStatus(422);
     }
 
+    public function testExtendDCache()
+    {
+        config([
+            'user_disks.about_to_expire_weeks' => 4,
+            'services.haai.client_id' => 'haai-client-id',
+            'services.haai.client_secret' => 'haai-client-secret',
+        ]);
+
+        $disk = UserDisk::factory()->create([
+            'type' => 'dcache',
+            'expires_at' => now()->addWeeks(3),
+            'options' => [
+                'token' => 'old-access-token',
+                'haai_refresh_token' => 'old-refresh-token',
+                'pathPrefix' => '/user/data',
+            ],
+        ]);
+
+        $this->mockHaaiSocialite();
+
+        $exp = now()->addDays(90)->getTimestamp();
+
+        Http::fake([
+            'login.helmholtz.de/oauth2/introspect' => Http::response([
+                'active' => true,
+                'exp' => $exp,
+            ], 200),
+            'login.helmholtz.de/*' => Http::response([
+                'access_token' => 'intermediate-token',
+            ], 200),
+            'keycloak.desy.de/*' => Http::response([
+                'access_token' => 'new-access-token',
+                'expires_in' => 300,
+            ], 200),
+        ]);
+
+        $this->be($disk->user);
+        $this->post("/api/v1/user-disks/{$disk->id}/extend")
+            ->assertRedirect('https://login.helmholtz.de/authorize');
+
+        $this->assertEquals($disk->id, session('dcache-disk-id'));
+
+        $this->get('/user-disks/dcache/callback')
+            ->assertRedirect(route('storage-disks'))
+            ->assertSessionHas('messageType', 'success')
+            ->assertSessionHas('message', 'Storage disk extended');
+
+        $disk->refresh();
+        $this->assertEquals($exp, $disk->expires_at->getTimestamp());
+        $this->assertEquals('new-access-token', $disk->options['token']);
+        $this->assertEquals('new-refresh-token', $disk->options['haai_refresh_token']);
+        $this->assertEquals('/user/data', $disk->options['pathPrefix']);
+        $this->assertNull(session('dcache-disk-id'));
+    }
+
+    public function testExtendDCacheExpired()
+    {
+        config([
+            'user_disks.about_to_expire_weeks' => 4,
+            'services.haai.client_id' => 'haai-client-id',
+            'services.haai.client_secret' => 'haai-client-secret',
+        ]);
+
+        $disk = UserDisk::factory()->create([
+            'type' => 'dcache',
+            'expires_at' => now()->subDay(),
+            'options' => [
+                'token' => 'old-access-token',
+                'haai_refresh_token' => 'old-refresh-token',
+            ],
+        ]);
+
+        $this->mockHaaiSocialite();
+
+        $exp = now()->addDays(90)->getTimestamp();
+
+        Http::fake([
+            'login.helmholtz.de/oauth2/introspect' => Http::response([
+                'active' => true,
+                'exp' => $exp,
+            ], 200),
+            'login.helmholtz.de/*' => Http::response([
+                'access_token' => 'intermediate-token',
+            ], 200),
+            'keycloak.desy.de/*' => Http::response([
+                'access_token' => 'new-access-token',
+                'expires_in' => 300,
+            ], 200),
+        ]);
+
+        $this->be($disk->user);
+        $this->post("/api/v1/user-disks/{$disk->id}/extend")
+            ->assertRedirect('https://login.helmholtz.de/authorize');
+
+        $this->assertEquals($disk->id, session('dcache-disk-id'));
+
+        $this->get('/user-disks/dcache/callback')
+            ->assertRedirect(route('storage-disks'))
+            ->assertSessionHas('messageType', 'success')
+            ->assertSessionHas('message', 'Storage disk extended');
+
+        $disk->refresh();
+        $this->assertEquals($exp, $disk->expires_at->getTimestamp());
+        $this->assertEquals('new-access-token', $disk->options['token']);
+        $this->assertEquals('new-refresh-token', $disk->options['haai_refresh_token']);
+    }
+
+    public function testExtendDCacheAutomatedRequest()
+    {
+        config(['user_disks.about_to_expire_weeks' => 4]);
+        $expires = now()->addWeeks(3);
+        $disk = UserDisk::factory()->create([
+            'type' => 'dcache',
+            'expires_at' => $expires,
+        ]);
+
+        $this->be($disk->user);
+        $this->postJson("/api/v1/user-disks/{$disk->id}/extend")->assertStatus(422);
+
+        $this->assertNull(session('dcache-disk-id'));
+        $this->assertEquals($expires->toDateTimeString(), $disk->fresh()->expires_at->toDateTimeString());
+    }
+
+    public function testExtendDCacheNotAboutToExpire()
+    {
+        config(['user_disks.about_to_expire_weeks' => 4]);
+        $disk = UserDisk::factory()->create([
+            'type' => 'dcache',
+            'expires_at' => now()->addWeeks(5),
+        ]);
+
+        $this->be($disk->user);
+        $this->post("/api/v1/user-disks/{$disk->id}/extend")
+            ->assertSessionHasErrors('id');
+
+        $this->assertNull(session('dcache-disk-id'));
+    }
+
+    public function testStoreDCacheExpiresAtRefreshToken()
+    {
+        config([
+            'user_disks.types' => ['dcache'],
+            'services.haai.client_id' => 'haai-client-id',
+            'services.haai.client_secret' => 'haai-client-secret',
+        ]);
+
+        $this->beUser();
+        $this->mockHaaiSocialite();
+
+        $exp = now()->addDays(90)->getTimestamp();
+
+        Http::fake([
+            'login.helmholtz.de/oauth2/introspect' => Http::response([
+                'active' => true,
+                'exp' => $exp,
+            ], 200),
+            'login.helmholtz.de/*' => Http::response([
+                'access_token' => 'intermediate-token',
+            ], 200),
+            'keycloak.desy.de/*' => Http::response([
+                'access_token' => 'dcache-access-token',
+                'expires_in' => 300,
+            ], 200),
+        ]);
+
+        $this->post("/api/v1/user-disks", [
+            'name' => 'my dcache disk',
+            'type' => 'dcache',
+        ])->assertRedirect('https://login.helmholtz.de/authorize');
+
+        $this->mockController->shouldReceive('validateDiskAccess')->once();
+        $this->get('/user-disks/dcache/callback');
+
+        $disk = UserDisk::where('user_id', $this->user()->id)->first();
+        $this->assertNotNull($disk);
+        $this->assertEquals($exp, $disk->expires_at->getTimestamp());
+        $this->assertEquals('new-refresh-token', $disk->options['haai_refresh_token']);
+
+        Http::assertSent(function ($request) {
+            return $request->url() === config('user_disks.dcache-token-exchange.helmholtz_introspection_endpoint')
+                && $request['token'] === 'new-refresh-token'
+                && $request['token_type_hint'] === 'refresh_token';
+        });
+    }
+
+    public function testStoreDCacheWithoutRefreshToken()
+    {
+        config(['user_disks.types' => ['dcache']]);
+
+        $this->beUser();
+
+        // HAAI omits the refresh token if offline_access was not granted.
+        $socialiteProvider = Mockery::mock(Provider::class);
+        $socialiteProvider->shouldReceive('redirectUrl')->andReturnSelf();
+        $socialiteProvider->shouldReceive('user')->andReturn((object) [
+            'token' => 'oidc-access-token',
+            'refreshToken' => null,
+        ]);
+
+        Socialite::shouldReceive('driver')
+            ->with('haai')
+            ->andReturn($socialiteProvider);
+
+        Log::shouldReceive('error')->once();
+        Http::fake();
+
+        $this->get('/user-disks/dcache/callback')
+            ->assertRedirect(route('create-storage-disks'))
+            ->assertSessionHas('messageType', 'danger')
+            ->assertSessionHas('message', 'There was an error while obtaining a dCache token.');
+
+        Http::assertNothingSent();
+        $this->assertNull(UserDisk::where('user_id', $this->user()->id)->first());
+    }
+
+    public function testStoreDCacheInactiveRefreshToken()
+    {
+        config(['user_disks.types' => ['dcache']]);
+
+        $this->beUser();
+        $this->mockHaaiSocialite();
+        Log::shouldReceive('error')->once();
+
+        Http::fake([
+            'login.helmholtz.de/oauth2/introspect' => Http::response(['active' => false], 200),
+            'login.helmholtz.de/*' => Http::response([
+                'access_token' => 'intermediate-token',
+            ], 200),
+            'keycloak.desy.de/*' => Http::response([
+                'access_token' => 'dcache-access-token',
+                'expires_in' => 300,
+            ], 200),
+        ]);
+
+        $this->get('/user-disks/dcache/callback')
+            ->assertRedirect(route('create-storage-disks'))
+            ->assertSessionHas('messageType', 'danger')
+            ->assertSessionHas('message', 'There was an error while obtaining a dCache token.');
+
+        $this->assertNull(UserDisk::where('user_id', $this->user()->id)->first());
+    }
+
+    public function testExtendDCacheInactiveRefreshToken()
+    {
+        $expires = now()->addWeeks(3);
+        $disk = UserDisk::factory()->create([
+            'type' => 'dcache',
+            'expires_at' => $expires,
+            'options' => [
+                'token' => 'old-access-token',
+                'haai_refresh_token' => 'old-refresh-token',
+            ],
+        ]);
+
+        $this->be($disk->user);
+        $this->mockHaaiSocialite();
+        Log::shouldReceive('error')->once();
+
+        Http::fake([
+            'login.helmholtz.de/oauth2/introspect' => Http::response(['active' => false], 200),
+            'login.helmholtz.de/*' => Http::response([
+                'access_token' => 'intermediate-token',
+            ], 200),
+            'keycloak.desy.de/*' => Http::response([
+                'access_token' => 'new-access-token',
+                'expires_in' => 300,
+            ], 200),
+        ]);
+
+        session(['dcache-disk-id' => $disk->id]);
+        $this->get('/user-disks/dcache/callback')
+            ->assertRedirect(route('storage-disks'))
+            ->assertSessionHas('messageType', 'danger')
+            ->assertSessionHas('message', 'There was an error while obtaining a dCache token.');
+
+        $disk->refresh();
+        $this->assertEquals('old-access-token', $disk->options['token']);
+        $this->assertEquals('old-refresh-token', $disk->options['haai_refresh_token']);
+        $this->assertEquals($expires->toDateTimeString(), $disk->expires_at->toDateTimeString());
+    }
+
+    /**
+     * Mock the HAAI Socialite driver for both the redirect and the callback of the
+     * dCache auth flow.
+     */
+    protected function mockHaaiSocialite()
+    {
+        $socialiteUser = (object) [
+            'token' => 'oidc-access-token',
+            'refreshToken' => 'new-refresh-token',
+        ];
+
+        $socialiteProvider = Mockery::mock(Provider::class);
+        $socialiteProvider->shouldReceive('redirectUrl')->with(url('/user-disks/dcache/callback'))->andReturnSelf();
+        $socialiteProvider->shouldReceive('setScopes')
+            ->with([
+                'openid',
+                'profile',
+                'email',
+                'eduperson_principal_name',
+                'token-exchange',
+                'offline_access',
+            ])
+            ->andReturnSelf();
+        $socialiteProvider->shouldReceive('with')->with(['prompt' => 'consent'])->andReturnSelf();
+        $socialiteProvider->shouldReceive('redirect')->andReturn(redirect('https://login.helmholtz.de/authorize'));
+        $socialiteProvider->shouldReceive('user')->andReturn($socialiteUser);
+
+        Socialite::shouldReceive('driver')
+            ->with('haai')
+            ->andReturn($socialiteProvider);
+    }
+
     public function testDestroy()
     {
         $disk = UserDisk::factory()->create();
@@ -1510,36 +1822,27 @@ class UserDiskControllerTest extends ApiTestCase
         ]);
 
         $this->beUser();
-
-        $socialiteUser = (object) ['token' => 'oidc-access-token'];
-
-        $socialiteProvider = Mockery::mock(Provider::class);
-        $socialiteProvider->shouldReceive('redirectUrl')->with(url('/user-disks/dcache/callback'))->andReturnSelf();
-        $socialiteProvider->shouldReceive('setScopes')->with(['openid', 'profile', 'email', 'eduperson_principal_name'])->andReturnSelf();
-        $socialiteProvider->shouldReceive('user')->andReturn($socialiteUser);
-        $socialiteProvider->shouldReceive('redirect');
-
-        Socialite::shouldReceive('driver')
-            ->with('haai')
-            ->andReturn($socialiteProvider);
+        $this->mockHaaiSocialite();
 
         Http::fake([
+            'login.helmholtz.de/oauth2/introspect' => Http::response([
+                'active' => true,
+                'exp' => now()->addDays(90)->getTimestamp(),
+            ], 200),
             'login.helmholtz.de/*' => Http::response([
                 'access_token' => 'intermediate-token',
             ], 200),
             'keycloak.desy.de/*' => Http::response([
                 'access_token' => 'dcache-access-token',
-                'refresh_token' => 'dcache-refresh-token',
-                'expires_in' => 3600,
-                'refresh_expires_in' => 86400,
+                'expires_in' => 300,
             ], 200),
         ]);
 
-        $response = $this->post("/api/v1/user-disks", [
+        $this->post("/api/v1/user-disks", [
             'name' => 'my dcache disk',
             'type' => 'dcache',
             'pathPrefix' => '/user/data',
-        ]);
+        ])->assertRedirect('https://login.helmholtz.de/authorize');
 
         $this->assertEquals('my dcache disk', session('dcache-disk-name'));
         $this->assertEquals('/user/data', session('dcache-disk-pathPrefix'));
@@ -1553,13 +1856,12 @@ class UserDiskControllerTest extends ApiTestCase
         $this->assertEquals('dcache', $disk->type);
         $this->assertNotNull($disk->expires_at);
         $this->assertEquals('dcache-access-token', $disk->options['token']);
-        $this->assertEquals('dcache-refresh-token', $disk->options['refresh_token']);
+        $this->assertEquals('new-refresh-token', $disk->options['haai_refresh_token']);
         $this->assertEquals('/user/data', $disk->options['pathPrefix']);
         $this->assertArrayHasKey('token_expires_at', $disk->options);
-        $this->assertArrayHasKey('refresh_token_expires_at', $disk->options);
 
         Http::assertSent(function ($request) {
-            return str_contains($request->url(), 'login.helmholtz.de')
+            return $request->url() === config('user_disks.dcache-token-exchange.helmholtz_token_endpoint')
                 && $request['grant_type'] === 'urn:ietf:params:oauth:grant-type:token-exchange'
                 && $request['subject_token'] === 'oidc-access-token'
                 && $request['audience'] === config('user_disks.dcache-token-exchange.keycloak_audience')
@@ -1588,7 +1890,7 @@ class UserDiskControllerTest extends ApiTestCase
 
         $this->beUser();
 
-        $socialiteUser = (object) ['token' => 'oidc-access-token'];
+        $socialiteUser = (object) ['token' => 'oidc-access-token', 'refreshToken' => 'haai-refresh-token'];
 
         $socialiteProvider = Mockery::mock(Provider::class);
         $socialiteProvider->shouldReceive('redirectUrl')->andReturnSelf();
@@ -1609,7 +1911,7 @@ class UserDiskControllerTest extends ApiTestCase
 
         $response->assertRedirect(route('create-storage-disks'));
         $response->assertSessionHas('messageType', 'danger');
-        $response->assertSessionHas('message', 'There was an error during the HAAI token exchange.');
+        $response->assertSessionHas('message', 'There was an error while obtaining a dCache token.');
 
         Http::assertNotSent(fn ($request) => str_contains($request->url(), 'keycloak.desy.de'));
 
@@ -1658,7 +1960,7 @@ class UserDiskControllerTest extends ApiTestCase
 
         $this->beUser();
 
-        $socialiteUser = (object) ['token' => 'oidc-access-token'];
+        $socialiteUser = (object) ['token' => 'oidc-access-token', 'refreshToken' => 'haai-refresh-token'];
 
         $socialiteProvider = Mockery::mock(Provider::class);
         $socialiteProvider->shouldReceive('redirectUrl')->andReturnSelf();
@@ -1679,7 +1981,7 @@ class UserDiskControllerTest extends ApiTestCase
 
         $response->assertRedirect(route('create-storage-disks'));
         $response->assertSessionHas('messageType', 'danger');
-        $response->assertSessionHas('message', 'There was an error during the HAAI token exchange.');
+        $response->assertSessionHas('message', 'There was an error while obtaining a dCache token.');
 
         $disk = UserDisk::where('user_id', $this->user()->id)->first();
         $this->assertNull($disk);
@@ -1694,9 +1996,8 @@ class UserDiskControllerTest extends ApiTestCase
             'name' => 'my dcache',
             'options' => [
                 'token' => 'access_token',
-                'refresh_token' => 'refresh_token',
+                'haai_refresh_token' => 'refresh_token',
                 'token_expires_at' => now()->addHour(),
-                'refresh_token_expires_at' => now()->addHours(3),
             ],
         ]);
 
@@ -1710,80 +2011,10 @@ class UserDiskControllerTest extends ApiTestCase
         $disk->refresh();
         $this->assertSame('/new/path', $disk->options['pathPrefix']);
         $this->assertEquals('access_token', $disk->options['token']);
-        $this->assertEquals('refresh_token', $disk->options['refresh_token']);
+        $this->assertEquals('refresh_token', $disk->options['haai_refresh_token']);
     }
 
-    public function testUpdateDCacheWithExpiredRefreshToken()
-    {
-        config([
-            'user_disks.types' => ['dcache'],
-            'user_disks.dcache-token-exchange.client_id' => 'test-client-id',
-            'user_disks.dcache-token-exchange.client_secret' => 'test-client-secret',
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
-        ]);
-
-        $disk = UserDisk::factory()->create([
-            'type' => 'dcache',
-            'name' => 'my dcache',
-            'options' => [
-                'token' => 'old_access_token',
-                'refresh_token' => 'old_refresh_token',
-                'token_expires_at' => now()->addMinutes(30),
-                'refresh_token_expires_at' => now()->addHour(),
-                'pathPrefix' => '/old/path',
-            ],
-        ]);
-
-        $this->be($disk->user);
-
-        $socialiteUser = (object) ['token' => 'oidc-access-token'];
-
-        $socialiteProvider = Mockery::mock(Provider::class);
-        $socialiteProvider->shouldReceive('redirectUrl')->with(url('/user-disks/dcache/callback'))->andReturnSelf();
-        $socialiteProvider->shouldReceive('setScopes')->with(['openid', 'profile', 'email', 'eduperson_principal_name'])->andReturnSelf();
-        $socialiteProvider->shouldReceive('user')->andReturn($socialiteUser);
-        $socialiteProvider->shouldReceive('redirect');
-
-        Socialite::shouldReceive('driver')
-            ->with('haai')
-            ->andReturn($socialiteProvider);
-
-        Http::fake([
-            'login.helmholtz.de/*' => Http::response([
-                'access_token' => 'intermediate-token',
-            ], 200),
-            'keycloak.desy.de/*' => Http::response([
-                'access_token' => 'new-access-token',
-                'refresh_token' => 'new-refresh-token',
-                'expires_in' => 3600,
-                'refresh_expires_in' => 86400,
-            ], 200),
-        ]);
-
-        $response = $this->putJson("/api/v1/user-disks/{$disk->id}", [
-            'pathPrefix' => '/new/path',
-        ]);
-
-        $this->assertEquals($disk->id, session('dcache-disk-id'));
-
-        $response = $this->get('/user-disks/dcache/callback');
-
-        $disk->refresh();
-        $this->assertEquals('new-access-token', $disk->options['token']);
-        $this->assertEquals('new-refresh-token', $disk->options['refresh_token']);
-        $this->assertEquals('/new/path', $disk->options['pathPrefix']);
-        $this->assertArrayHasKey('token_expires_at', $disk->options);
-        $this->assertArrayHasKey('refresh_token_expires_at', $disk->options);
-
-        Http::assertSent(function ($request) {
-            return str_contains($request->url(), 'keycloak.desy.de')
-                && $request['grant_type'] === 'urn:ietf:params:oauth:grant-type:jwt-bearer'
-                && $request['assertion'] === 'intermediate-token';
-        });
-    }
-
-    public function testUpdateDCacheWithExpiredRefreshTokenErrorObtainingAAIAttributes()
+    public function testExtendDCacheErrorObtainingAAIAttributes()
     {
         config([
             'user_disks.types' => ['dcache'],
@@ -1796,9 +2027,8 @@ class UserDiskControllerTest extends ApiTestCase
             'name' => 'my dcache',
             'options' => [
                 'token' => 'old_access_token',
-                'refresh_token' => 'old_refresh_token',
+                'haai_refresh_token' => 'old_refresh_token',
                 'token_expires_at' => now()->addMinutes(30),
-                'refresh_token_expires_at' => now()->addHour(),
             ],
         ]);
 
@@ -1817,16 +2047,16 @@ class UserDiskControllerTest extends ApiTestCase
         session(['dcache-disk-id' => $disk->id]);
         $response = $this->get('/user-disks/dcache/callback');
 
-        $response->assertRedirect(route('update-storage-disks', $disk->id));
+        $response->assertRedirect(route('storage-disks'));
         $response->assertSessionHas('messageType', 'danger');
         $response->assertSessionHas('message', 'There was an error while obtaining the user attributes.');
 
         $disk->refresh();
         $this->assertEquals('old_access_token', $disk->options['token']);
-        $this->assertEquals('old_refresh_token', $disk->options['refresh_token']);
+        $this->assertEquals('old_refresh_token', $disk->options['haai_refresh_token']);
     }
 
-    public function testUpdateDCacheWithExpiredRefreshTokenErrorDuringHaaiExchange()
+    public function testExtendDCacheErrorDuringHaaiExchange()
     {
         config([
             'user_disks.types' => ['dcache'],
@@ -1841,16 +2071,15 @@ class UserDiskControllerTest extends ApiTestCase
             'name' => 'my dcache',
             'options' => [
                 'token' => 'old_access_token',
-                'refresh_token' => 'old_refresh_token',
+                'haai_refresh_token' => 'old_refresh_token',
                 'token_expires_at' => now()->addMinutes(30),
-                'refresh_token_expires_at' => now()->addHour(),
             ],
         ]);
 
         $this->be($disk->user);
 
 
-        $socialiteUser = (object) ['token' => 'oidc-access-token'];
+        $socialiteUser = (object) ['token' => 'oidc-access-token', 'refreshToken' => 'haai-refresh-token'];
 
         $socialiteProvider = Mockery::mock(Provider::class);
         $socialiteProvider->shouldReceive('redirectUrl')->andReturnSelf();
@@ -1870,13 +2099,13 @@ class UserDiskControllerTest extends ApiTestCase
         session(['dcache-disk-id' => $disk->id]);
         $response = $this->get('/user-disks/dcache/callback');
 
-        $response->assertRedirect(route('update-storage-disks', $disk->id));
+        $response->assertRedirect(route('storage-disks'));
         $response->assertSessionHas('messageType', 'danger');
-        $response->assertSessionHas('message', 'There was an error during the HAAI token exchange.');
+        $response->assertSessionHas('message', 'There was an error while obtaining a dCache token.');
 
         $disk->refresh();
         $this->assertEquals('old_access_token', $disk->options['token']);
-        $this->assertEquals('old_refresh_token', $disk->options['refresh_token']);
+        $this->assertEquals('old_refresh_token', $disk->options['haai_refresh_token']);
     }
 
     public function testStoreDCacheErrorDuringJwtGrant()
@@ -1891,7 +2120,7 @@ class UserDiskControllerTest extends ApiTestCase
 
         $this->beUser();
 
-        $socialiteUser = (object) ['token' => 'oidc-access-token'];
+        $socialiteUser = (object) ['token' => 'oidc-access-token', 'refreshToken' => 'haai-refresh-token'];
 
         $socialiteProvider = Mockery::mock(Provider::class);
         $socialiteProvider->shouldReceive('redirectUrl')->andReturnSelf();
@@ -1919,7 +2148,7 @@ class UserDiskControllerTest extends ApiTestCase
         $this->assertNull($disk);
     }
 
-    public function testUpdateDCacheWithExpiredRefreshTokenErrorDuringJwtGrant()
+    public function testExtendDCacheErrorDuringJwtGrant()
     {
         config([
             'user_disks.types' => ['dcache'],
@@ -1934,15 +2163,14 @@ class UserDiskControllerTest extends ApiTestCase
             'name' => 'my dcache',
             'options' => [
                 'token' => 'old_access_token',
-                'refresh_token' => 'old_refresh_token',
+                'haai_refresh_token' => 'old_refresh_token',
                 'token_expires_at' => now()->addMinutes(30),
-                'refresh_token_expires_at' => now()->addHour(),
             ],
         ]);
 
         $this->be($disk->user);
 
-        $socialiteUser = (object) ['token' => 'oidc-access-token'];
+        $socialiteUser = (object) ['token' => 'oidc-access-token', 'refreshToken' => 'haai-refresh-token'];
 
         $socialiteProvider = Mockery::mock(Provider::class);
         $socialiteProvider->shouldReceive('redirectUrl')->andReturnSelf();
@@ -1963,12 +2191,12 @@ class UserDiskControllerTest extends ApiTestCase
         session(['dcache-disk-id' => $disk->id]);
         $response = $this->get('/user-disks/dcache/callback');
 
-        $response->assertRedirect(route('update-storage-disks', $disk->id));
+        $response->assertRedirect(route('storage-disks'));
         $response->assertSessionHas('messageType', 'danger');
         $response->assertSessionHas('message', 'There was an error while obtaining a dCache token.');
 
         $disk->refresh();
         $this->assertEquals('old_access_token', $disk->options['token']);
-        $this->assertEquals('old_refresh_token', $disk->options['refresh_token']);
+        $this->assertEquals('old_refresh_token', $disk->options['haai_refresh_token']);
     }
 }

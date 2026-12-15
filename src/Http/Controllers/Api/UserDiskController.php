@@ -82,7 +82,7 @@ class UserDiskController extends Controller
      */
     public function dCacheCallback(Request $request)
     {
-        // This is null if a new disk is created.
+        // This is null if a new disk is created. Otherwise an existing disk is extended.
         $id = $request->session()->pull('dcache-disk-id');
 
         if (is_null($id)) {
@@ -95,7 +95,7 @@ class UserDiskController extends Controller
             }
 
         } else {
-            $redirectResponse = redirect()->route('update-storage-disks', $id);
+            $redirectResponse = redirect()->route('storage-disks');
         }
 
         try {
@@ -108,6 +108,15 @@ class UserDiskController extends Controller
             return $redirectResponse
                 ->with('messageType', 'danger')
                 ->with('message', 'There was an error while obtaining the user attributes.');
+        }
+
+        // HAAI only issues a refresh token if the offline_access scope was granted.
+        if (empty($user->refreshToken)) {
+            Log::error('The HAAI response contained no refresh token.');
+
+            return $redirectResponse
+                ->with('messageType', 'danger')
+                ->with('message', 'There was an error while obtaining a dCache token.');
         }
 
         try {
@@ -124,6 +133,17 @@ class UserDiskController extends Controller
         // tokens are obtained, as the JWT Authorization Grant issues no refresh token.
         $diskOptions['haai_refresh_token'] = $user->refreshToken;
 
+        // The disk can only be used as long as the HAAI refresh token is valid.
+        try {
+            $expiresAt = UserDisk::getHaaiRefreshTokenExpiresAt($user->refreshToken);
+        } catch (Exception $e) {
+            Log::error('The HAAI refresh token is invalid.', ['exception' => $e]);
+
+            return $redirectResponse
+                ->with('messageType', 'danger')
+                ->with('message', 'There was an error while obtaining a dCache token.');
+        }
+
         // The auth flow was initiated for a new storage disk.
         if (is_null($id)) {
             $name = $request->session()->pull('dcache-disk-name');
@@ -137,43 +157,46 @@ class UserDiskController extends Controller
                 $name,
                 'dcache',
                 $request->user()->id,
-                $diskOptions
+                $diskOptions,
+                $expiresAt
             );
         }
 
-        // Otherwise the auth flow was initiated for an existing storage disk.
+        // Otherwise the auth flow was initiated to extend an existing storage disk.
         $disk = UserDisk::find($id);
 
         if (is_null($disk)) {
-            return redirect()->route('create-storage-disks')
+            return $redirectResponse
                 ->with('messageType', 'danger')
                 ->with('message', 'The storage disk could not be found.');
         } else if (!$request->user()->can('update', $disk)) {
-            return redirect()->route('create-storage-disks')
+            return $redirectResponse
                 ->with('messageType', 'danger')
                 ->with('message', 'You are not authorized to update this storage disk.');
         }
 
         $disk->options = array_merge($disk->options, $diskOptions);
+        $disk->expires_at = $expiresAt;
         $disk->save();
 
         return $redirectResponse
             ->with('messageType', 'success')
-            ->with('message', 'The dCache token was refreshed.');
-
+            ->with('message', 'Storage disk extended');
     }
 
     /**
      * Check if a new storage disk has valid options/credentials and create it
      */
-    protected function validateAndCreateDisk(string $name, string $type, int $userId, array $options = [])
+    protected function validateAndCreateDisk(string $name, string $type, int $userId, array $options = [], ?\DateTimeInterface $expiresAt = null)
     {
-        $disk = DB::transaction(function () use ($name, $type, $userId, $options) {
+        $expiresAt ??= now()->addMonths(config('user_disks.expires_months'));
+
+        $disk = DB::transaction(function () use ($name, $type, $userId, $options, $expiresAt) {
             $disk = UserDisk::create([
                 'name' => $name,
                 'type' => $type,
                 'user_id' => $userId,
-                'expires_at' => now()->addMonths(config('user_disks.expires_months')),
+                'expires_at' => $expiresAt,
                 'options' => $options,
             ]);
 
@@ -243,12 +266,6 @@ class UserDiskController extends Controller
 
             $request->disk->save();
 
-            if ($request->disk->isDCacheRefreshTokenExpiring()) {
-                $request->session()->put('dcache-disk-id', $request->disk->id);
-
-                return $this->dCacheAuthFlow();
-            }
-
             match ($request->disk->type) {
                 's3' => $this->validateS3Config($request->disk),
                 'aruna' => $this->validateS3Config($request->disk),
@@ -271,6 +288,8 @@ class UserDiskController extends Controller
      * @apiName ExtendStorageDisk
      * @apiPermission storageDiskOwner
      *
+     * @apiDescription dCache storage disks can only be extended in the browser, as this requires a new login.
+     *
      * @apiParam {Number} id The storage disk ID.
      *
      * @param ExtendUserDisk $request
@@ -278,6 +297,18 @@ class UserDiskController extends Controller
      */
     public function extend(ExtendUserDisk $request)
     {
+        if ($request->disk->type === 'dcache') {
+            if ($this->isAutomatedRequest()) {
+                throw ValidationException::withMessages([
+                    'id' => 'dCache storage disks can only be extended in the browser.',
+                ]);
+            }
+
+            $request->session()->put('dcache-disk-id', $request->disk->id);
+
+            return $this->dCacheAuthFlow();
+        }
+
         $request->disk->extend();
 
         if (!$this->isAutomatedRequest()) {
