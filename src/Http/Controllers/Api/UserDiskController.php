@@ -96,6 +96,17 @@ class UserDiskController extends Controller
 
         } else {
             $redirectResponse = redirect()->route('storage-disks');
+            $disk = UserDisk::find($id);
+
+            if (is_null($disk)) {
+                return $redirectResponse
+                    ->with('messageType', 'danger')
+                    ->with('message', 'The storage disk could not be found.');
+            } else if (!$request->user()->can('update', $disk)) {
+                return $redirectResponse
+                    ->with('messageType', 'danger')
+                    ->with('message', 'You are not authorized to update this storage disk.');
+            }
         }
 
         try {
@@ -163,18 +174,6 @@ class UserDiskController extends Controller
         }
 
         // Otherwise the auth flow was initiated to extend an existing storage disk.
-        $disk = UserDisk::find($id);
-
-        if (is_null($disk)) {
-            return $redirectResponse
-                ->with('messageType', 'danger')
-                ->with('message', 'The storage disk could not be found.');
-        } else if (!$request->user()->can('update', $disk)) {
-            return $redirectResponse
-                ->with('messageType', 'danger')
-                ->with('message', 'You are not authorized to update this storage disk.');
-        }
-
         $disk->options = array_merge($disk->options, $diskOptions);
         $disk->expires_at = $expiresAt;
         $disk->save();

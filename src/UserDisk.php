@@ -194,7 +194,8 @@ class UserDisk extends Model
         $intermediateToken = $response->json('access_token');
 
         if (!$intermediateToken) {
-            // Don't include the response body because it may contain other tokens.
+            // Don't include the response body because a successful response may
+            // contain other tokens.
             throw new Exception('The HAAI token exchange response contained no access token.');
         }
 
@@ -289,16 +290,6 @@ class UserDisk extends Model
                     'grant_type' => 'refresh_token',
                     'refresh_token' => $refreshToken,
                 ]);
-
-            // The refresh token was revoked or expired, so the disk is unusable until
-            // the user logs in again. Expiring it makes the UI and notifications show
-            // that.
-            if ($response->status() === 400 && $response->json('error') === 'invalid_grant') {
-                Log::warning("The HAAI refresh token of storage disk {$this->id} is invalid.");
-                $this->update(['expires_at' => now()]);
-
-                return false;
-            }
 
             $data = $response->throw()->json();
             $options = array_merge(

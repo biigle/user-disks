@@ -451,17 +451,16 @@ class UserDiskTest extends ModelTestCase
 
     public function testRefreshDCacheTokenInvalidGrant()
     {
-        $this->freezeTime();
-
         Http::fake([
             'login.helmholtz.de/*' => Http::response(['error' => 'invalid_grant'], 400),
         ]);
 
         Log::shouldReceive('warning')->once();
 
+        $expires = now()->addWeeks(3);
         $disk = UserDisk::factory()->create([
             'type' => 'dcache',
-            'expires_at' => now()->addWeeks(3),
+            'expires_at' => $expires,
             'options' => [
                 'token' => 'old-token',
                 'haai_refresh_token' => 'old-refresh-token',
@@ -470,7 +469,7 @@ class UserDiskTest extends ModelTestCase
 
         $this->assertFalse($disk->refreshDCacheToken());
         $disk->refresh();
-        $this->assertEquals(now()->toDateTimeString(), $disk->expires_at->toDateTimeString());
+        $this->assertEquals($expires->toDateTimeString(), $disk->expires_at->toDateTimeString());
         $this->assertEquals('old-token', $disk->options['token']);
         Http::assertSentCount(1);
     }

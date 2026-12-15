@@ -137,7 +137,7 @@ class UserDiskControllerTest extends ApiTestCase
     {
         $disk = UserDisk::factory()->create([
             'type' => 'dcache',
-            'expires_at' => now()->addDays(30)->addHour(),
+            'expires_at' => now()->addWeeks(3),
             'options' => [
                 'token' => 'access_token',
                 'haai_refresh_token' => 'refresh_token',
@@ -147,7 +147,7 @@ class UserDiskControllerTest extends ApiTestCase
         $this->be($disk->user);
         $this->get("storage-disks/{$disk->id}")
             ->assertStatus(200)
-            ->assertSeeText('You need to re-authorize the connection 4 weeks from now')
+            ->assertSeeText('You need to re-authorize the connection '.$disk->expires_at->diffForHumans())
             ->assertSeeText('BIIGLE will notify you in time.');
     }
 
