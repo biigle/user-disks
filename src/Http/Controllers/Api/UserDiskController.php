@@ -19,6 +19,27 @@ use Laravel\Socialite\Facades\Socialite;
 class UserDiskController extends Controller
 {
     /**
+     * Lists all storage disks of the authenticated user
+     * 
+     * @api {get} user-disks Get all storage disks for the authenticated user
+     * @apiGroup StorageDisks
+     * @apiName IndexStorageDisks
+     * @apiPermission user
+     * 
+     * @param Request $request
+     * @return \Illuminate\Database\Eloquent\Collection<int, \Biigle\Modules\UserDisks\UserDisk>
+     */
+    public function index(Request $request) 
+    {
+        $this->authorize('create', UserDisk::class);
+        
+        return UserDisk::where('user_id', $request->user()->id)
+            ->select(['id', 'name', 'type', 'expires_at'])
+            ->orderBy('id')
+            ->get();
+    }    
+
+    /**
      * Initialize a new user storage disk
      *
      * @api {post} user-disks Create a new storage disk
@@ -164,13 +185,17 @@ class UserDiskController extends Controller
                 $diskOptions['pathPrefix'] = $pathPrefix;
             }
 
-            return $this->validateAndCreateDisk(
-                $name,
-                'dcache',
-                $request->user()->id,
-                $diskOptions,
-                $expiresAt
-            );
+            try {
+                return $this->validateAndCreateDisk(
+                    $name,
+                    'dcache',
+                    $request->user()->id,
+                    $diskOptions,
+                    $expiresAt
+                );
+            } catch (ValidationException $e) {
+                throw $e->redirectTo(route('create-storage-disks'));
+            }
         }
 
         // Otherwise the auth flow was initiated to extend an existing storage disk.
@@ -359,7 +384,8 @@ class UserDiskController extends Controller
         $bucket = $options['bucket'];
 
         // Check whether the endpoint contains the bucket name at the beginning or end of url
-        if (!preg_match("/(\/\/{$bucket}\.|[a-zA-Z]\/{$bucket}($|\/))/", $endpoint)) {
+        if (Str::doesntStartWith($endpoint, ["https://$bucket.", "http://$bucket."])
+            && Str::doesntEndWith($endpoint, ["/$bucket", "/$bucket/"])) {
             throw ValidationException::withMessages(['endpoint' => 'The endpoint URL must contain the bucket name. Please check if the name is present and spelled correctly.']);
         }
 

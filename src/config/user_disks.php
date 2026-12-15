@@ -42,7 +42,7 @@ return [
 
         'dcache' => [
             'driver' => 'dcache',
-            'baseUri' => 'https://hifis-storage.desy.de:2880',
+            'baseUri' => 'https://hifis-storage.desy.de',
             'pathPrefix' => '',
         ],
 
@@ -84,7 +84,7 @@ return [
      */
     'store_validation' => [
         's3' => [
-            'bucket' => 'required',
+            'bucket' => ['required','min:3', 'max:63', 's3_bucket_name'],
             'region' => 'nullable',
             'endpoint' => 'required|url',
             'key' => 'required',
@@ -126,7 +126,7 @@ return [
      */
     'update_validation' => [
         's3' => [
-            'bucket' => 'filled',
+            'bucket' => ['filled', 'min:3', 'max:63', 's3_bucket_name'],
             'region' => 'nullable',
             'endpoint' => 'filled|url',
             'key' => 'filled',
