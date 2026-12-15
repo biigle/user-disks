@@ -18,6 +18,15 @@ class UserDiskTest extends ModelTestCase
      */
     protected static $modelClass = UserDisk::class;
 
+    public function setUp(): void
+    {
+        parent::setUp();
+        config([
+            'services.haai.client_id' => 'haai-client-id',
+            'services.haai.client_secret' => 'haai-client-secret',
+        ]);
+    }
+
     public function testAttributes()
     {
         $this->assertNotNull($this->model->type);
@@ -233,11 +242,6 @@ class UserDiskTest extends ModelTestCase
 
     public function testGetHaaiRefreshTokenExpiresAt()
     {
-        config([
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
-        ]);
-
         $exp = now()->addDays(90)->getTimestamp();
 
         Http::fake([
@@ -364,8 +368,6 @@ class UserDiskTest extends ModelTestCase
         config([
             'user_disks.dcache-token-exchange.client_id' => 'test-client-id',
             'user_disks.dcache-token-exchange.client_secret' => 'test-client-secret',
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
         ]);
 
         Http::fake(function ($request) {

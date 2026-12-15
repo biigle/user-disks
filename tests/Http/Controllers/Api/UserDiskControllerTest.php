@@ -19,6 +19,10 @@ class UserDiskControllerTest extends ApiTestCase
     public function setUp(): void
     {
         parent::setUp();
+        config([
+            'services.haai.client_id' => 'haai-client-id',
+            'services.haai.client_secret' => 'haai-client-secret',
+        ]);
         $this->mockController = Mockery::mock(UserDiskController::class)->shouldAllowmockingProtectedMethods()->makePartial();
         $this->app->instance(UserDiskController::class, $this->mockController);
     }
@@ -1606,8 +1610,6 @@ class UserDiskControllerTest extends ApiTestCase
     {
         config([
             'user_disks.about_to_expire_weeks' => 4,
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
         ]);
 
         $disk = UserDisk::factory()->create([
@@ -1661,8 +1663,6 @@ class UserDiskControllerTest extends ApiTestCase
     {
         config([
             'user_disks.about_to_expire_weeks' => 4,
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
         ]);
 
         $disk = UserDisk::factory()->create([
@@ -1744,8 +1744,6 @@ class UserDiskControllerTest extends ApiTestCase
     {
         config([
             'user_disks.types' => ['dcache'],
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
         ]);
 
         $this->beUser();
@@ -1934,8 +1932,6 @@ class UserDiskControllerTest extends ApiTestCase
             'user_disks.types' => ['dcache'],
             'user_disks.dcache-token-exchange.client_id' => 'test-client-id',
             'user_disks.dcache-token-exchange.client_secret' => 'test-client-secret',
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
         ]);
 
         $this->beUser();
@@ -2001,8 +1997,6 @@ class UserDiskControllerTest extends ApiTestCase
             'user_disks.types' => ['dcache'],
             'user_disks.dcache-token-exchange.client_id' => 'test-client-id',
             'user_disks.dcache-token-exchange.client_secret' => 'test-client-secret',
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
         ]);
 
         $this->beUser();
@@ -2071,8 +2065,6 @@ class UserDiskControllerTest extends ApiTestCase
             'user_disks.types' => ['dcache'],
             'user_disks.dcache-token-exchange.client_id' => 'test-client-id',
             'user_disks.dcache-token-exchange.client_secret' => 'test-client-secret',
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
         ]);
 
         $this->beUser();
@@ -2179,8 +2171,6 @@ class UserDiskControllerTest extends ApiTestCase
             'user_disks.types' => ['dcache'],
             'user_disks.dcache-token-exchange.client_id' => 'test-client-id',
             'user_disks.dcache-token-exchange.client_secret' => 'test-client-secret',
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
         ]);
 
         $disk = UserDisk::factory()->create([
@@ -2231,8 +2221,6 @@ class UserDiskControllerTest extends ApiTestCase
             'user_disks.types' => ['dcache'],
             'user_disks.dcache-token-exchange.client_id' => 'test-client-id',
             'user_disks.dcache-token-exchange.client_secret' => 'test-client-secret',
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
         ]);
 
         $this->beUser();
@@ -2271,8 +2259,6 @@ class UserDiskControllerTest extends ApiTestCase
             'user_disks.types' => ['dcache'],
             'user_disks.dcache-token-exchange.client_id' => 'test-client-id',
             'user_disks.dcache-token-exchange.client_secret' => 'test-client-secret',
-            'services.haai.client_id' => 'haai-client-id',
-            'services.haai.client_secret' => 'haai-client-secret',
         ]);
 
         $disk = UserDisk::factory()->create([
